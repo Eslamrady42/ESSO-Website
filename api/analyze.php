@@ -25,6 +25,22 @@ $manualNotes = [];
 $visualFiles = [];
 
 /*
+ * OpenAI Responses accepts a combined maximum of 50 MB of file inputs.
+ * The browser currently allows up to ten 10 MB files, so enforce the API's
+ * aggregate limit before uploading any PDFs to OpenAI.
+ */
+$totalPlanBytes = 0;
+foreach ($files as $id) {
+    $candidatePath = resolve_private_upload($id);
+    if ($candidatePath && is_file($candidatePath)) {
+        $totalPlanBytes += (int)filesize($candidatePath);
+    }
+}
+if ($totalPlanBytes > 50 * 1024 * 1024) {
+    fail_json('The combined floor-plan upload exceeds OpenAI’s 50 MB request limit. Please split the plans into smaller analysis batches.', 413);
+}
+
+/*
  * ESSO now uses OpenAI only. Provider selection happens before media preparation
  * so PDFs are uploaded as OpenAI user_data files and images are sent as image inputs.
  */
@@ -482,6 +498,35 @@ if ($response !== false && $httpCode >= 200 && $httpCode < 300 && trim($text) !=
         $text = $draftText;
     }
 }
+/*
+ * PDF files are uploaded to OpenAI only for this analysis. Delete those
+ * temporary provider-side copies after both the analysis and verification pass.
+ */
+foreach ($visualFiles as $vf) {
+    $openAiFileId = (string)($vf['openai_file_id'] ?? '');
+    if ($openAiFileId === '') {
+        continue;
+    }
+    $cleanupCh = @curl_init('https://api.openai.com/v1/files/'.rawurlencode($openAiFileId));
+    if ($cleanupCh === false) {
+        audit_log('OpenAI temporary file cleanup could not initialize cURL.');
+        continue;
+    }
+    curl_setopt_array($cleanupCh, [
+        CURLOPT_RETURNTRANSFER => true,
+        CURLOPT_CUSTOMREQUEST => 'DELETE',
+        CURLOPT_HTTPHEADER => ['Authorization: Bearer '.OPENAI_API_KEY],
+        CURLOPT_TIMEOUT => 15,
+    ]);
+    $cleanupResponse = curl_exec($cleanupCh);
+    $cleanupCode = (int)curl_getinfo($cleanupCh, CURLINFO_HTTP_CODE);
+    $cleanupError = curl_error($cleanupCh);
+    curl_close($cleanupCh);
+    if ($cleanupResponse === false || $cleanupCode < 200 || $cleanupCode >= 300) {
+        audit_log('OpenAI temporary file cleanup failed HTTP '.$cleanupCode.' '.substr($cleanupError, 0, 160));
+    }
+}
+
 if ($response !== false && $httpCode >= 200 && $httpCode < 300 && trim($text) === '') {
     $analysisMessage = $serverMessage !== '' ? $serverMessage : 'OpenAI returned no structured analysis content.';
     audit_log('OpenAI analysis empty response HTTP '.$httpCode.' '.$analysisMessage);
